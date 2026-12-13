@@ -58,6 +58,8 @@ type ProviderStatus = {
   provider: string;
   status: string;
   configured: boolean;
+  health?: string;
+  last_error?: string | null;
   universe_configured?: boolean;
   message: string;
 };
@@ -263,15 +265,28 @@ export function AdvancedScreener() {
       </p>
       {provider && !provider.configured && (
         <div className="provider-warning" role="status">
-          {provider.message}{" "}
-          {provider.provider === "finnhub" ? (
-            <>Configure <code>FINNHUB_API_KEY</code>, then restart the API.</>
-          ) : (
-            <>Configure <code>MARKET_DATA_PROVIDER=csv</code> and{" "}
-            <code>MARKET_DATA_CSV_DIR</code>, then restart the API.</>
+          {provider.message}
+          {provider.provider === "finnhub" && (
+            <> Configure <code>FINNHUB_API_KEY</code>, then restart the API.</>
+          )}
+          {provider.provider === "upstox" && (
+            <> Configure <code>UPSTOX_ACCESS_TOKEN</code>, then restart the API.</>
+          )}
+          {provider.provider === "csv" && (
+            <> Configure <code>MARKET_DATA_CSV_DIR</code>, then restart the API.</>
+          )}
+          {provider.provider === "unconfigured" && (
+            <> Select an explicit provider using <code>MARKET_DATA_PROVIDER</code>.</>
           )}
         </div>
       )}
+      {provider &&
+        provider.configured &&
+        (provider.health === "DEGRADED" || provider.health === "UNAVAILABLE") && (
+          <div className="provider-warning" role="status">
+            Provider health: {provider.health}. {provider.last_error ?? provider.message}
+          </div>
+        )}
       {provider?.provider === "finnhub" &&
         provider.configured &&
         !provider.universe_configured && (

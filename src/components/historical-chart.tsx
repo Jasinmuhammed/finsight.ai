@@ -40,6 +40,23 @@ type ChartData = {
   };
 };
 
+type QuotePayload = {
+  symbol: string;
+  exchange: "NSE" | "BSE";
+  last_price: number;
+  change: number;
+  change_percent: number;
+  volume: number | null;
+  timestamp: string;
+  provider: string;
+  source: string;
+  data_status: "LIVE" | "DELAYED" | "HISTORICAL" | "DEMO";
+};
+
+type ProviderStatus = {
+  capabilities?: { streaming?: boolean };
+};
+
 type ApiError = { detail?: string };
 type Instrument = {
   symbol: string;
@@ -47,6 +64,10 @@ type Instrument = {
   name: string;
 };
 type PortfolioOption = { id: string; name: string };
+
+function isQuotePayload(value: QuotePayload | ApiError): value is QuotePayload {
+  return "last_price" in value && typeof value.last_price === "number";
+}
 
 type ResearchResult = {
   symbol: string;
@@ -137,6 +158,7 @@ export function HistoricalChart({
   mode?: HistoricalChartMode;
 }) {
   const chartRef = useRef<SVGSVGElement>(null);
+  const streamRef = useRef<WebSocket | null>(null);
   const [symbol, setSymbol] = useState("");
   const [exchange, setExchange] = useState("NSE");
   const [startDate, setStartDate] = useState("");
@@ -144,6 +166,9 @@ export function HistoricalChart({
   const [instruments, setInstruments] = useState<Instrument[]>([]);
   const [searchMessage, setSearchMessage] = useState("");
   const [data, setData] = useState<ChartData | null>(null);
+  const [quote, setQuote] = useState<QuotePayload | null>(null);
+  const [quoteError, setQuoteError] = useState("");
+  const [streamStatus, setStreamStatus] = useState("");
   const [hoverIndex, setHoverIndex] = useState<number | null>(null);
   const [visibleBars, setVisibleBars] = useState(2000);
   const [showSma, setShowSma] = useState(true);
@@ -163,6 +188,13 @@ export function HistoricalChart({
   const [riskAssessment, setRiskAssessment] = useState<RiskMeterResponse | null>(null);
   const [riskMeterLoading, setRiskMeterLoading] = useState(false);
   const [riskMeterError, setRiskMeterError] = useState("");
+
+  useEffect(
+    () => () => {
+      streamRef.current?.close();
+    },
+    [],
+  );
 
   useEffect(() => {
     if (mode !== "analysis") return;
@@ -265,6 +297,11 @@ export function HistoricalChart({
     setLoading(true);
     setError("");
     setData(null);
+    setQuote(null);
+    setQuoteError("");
+    setStreamStatus("");
+    streamRef.current?.close();
+    streamRef.current = null;
     setHoverIndex(null);
     setVisibleBars(2000);
 
@@ -308,6 +345,75 @@ export function HistoricalChart({
         dataAsOf: candles.data_as_of,
         performance: indicators.performance,
       });
+      try {
+        const quoteResponse = await fetch(`${path}/quote`);
+        const quotePayload = (await quoteResponse.json()) as
+          | QuotePayload
+          | ApiError;
+        if (!quoteResponse.ok || !isQuotePayload(quotePayload)) {
+          throw new Error(
+            "detail" in quotePayload && quotePayload.detail
+              ? quotePayload.detail
+              : `Quote request failed (${quoteResponse.status}).`,
+          );
+        }
+        setQuote(quotePayload);
+      } catch (quoteRequestError) {
+        setQuote(null);
+        setQuoteError(
+          quoteRequestError instanceof Error
+            ? quoteRequestError.message
+            : "Quote data is unavailable from the selected provider.",
+        );
+      }
+      try {
+        const statusResponse = await fetch(`${apiBase}/market-data/status`);
+        if (statusResponse.ok) {
+          const providerStatus =
+            (await statusResponse.json()) as ProviderStatus;
+          if (providerStatus.capabilities?.streaming) {
+            const socketBase = apiBase.replace(/^http/, "ws");
+            const socket = new WebSocket(
+              `${socketBase}/market-data/instruments/${exchange}/${encodeURIComponent(cleanSymbol)}/stream`,
+            );
+            streamRef.current = socket;
+            setStreamStatus("Connecting to authorized stream…");
+            socket.onopen = () => setStreamStatus("STREAM CONNECTED");
+            socket.onmessage = (event) => {
+              const update = JSON.parse(event.data) as
+                | QuotePayload
+                | ApiError;
+              if (!isQuotePayload(update)) {
+                if ("detail" in update) {
+                  setQuoteError(update.detail ?? "Market stream is unavailable.");
+                } else {
+                  setQuoteError("The provider returned an invalid quote update.");
+                }
+                setStreamStatus("STREAM UNAVAILABLE");
+                socket.close();
+                return;
+              }
+              setQuote(update);
+            };
+            socket.onerror = () => {
+              setQuoteError(
+                "The provider stream could not be opened; the quote snapshot remains unchanged.",
+              );
+              setStreamStatus("STREAM UNAVAILABLE");
+            };
+            socket.onclose = () => {
+              if (streamRef.current === socket) {
+                streamRef.current = null;
+                setStreamStatus((current) =>
+                  current === "STREAM CONNECTED" ? "STREAM DISCONNECTED" : current,
+                );
+              }
+            };
+          }
+        }
+      } catch {
+        setStreamStatus("STREAM STATUS UNAVAILABLE");
+      }
     } catch (requestError) {
       setError(
         requestError instanceof Error
@@ -596,9 +702,31 @@ export function HistoricalChart({
             </span>
           </div>
           <p className="data-provenance">
-            {data.source} · Latest bar as of{" "}
+            {exchange}:{symbol.toUpperCase()} · {data.source} · HISTORICAL · Latest bar as of{" "}
             {data.dataAsOf ? formatTimestamp(data.dataAsOf) : "unknown"} · Historical data, not live.
           </p>
+          {quote && (
+            <p className="data-provenance" role="status">
+              {quote.exchange}:{quote.symbol} · {quote.provider} · {quote.data_status} · ₹
+              {quote.last_price.toLocaleString("en-IN", {
+                minimumFractionDigits: 2,
+                maximumFractionDigits: 2,
+              })}
+              {" · "}
+              {quote.change_percent >= 0 ? "+" : ""}
+              {quote.change_percent.toFixed(2)}% · volume{" "}
+              {quote.volume === null
+                ? "unavailable"
+                : quote.volume.toLocaleString("en-IN")}{" "}
+              · {quote.source} · as of {formatTimestamp(quote.timestamp)}
+              {streamStatus ? ` · ${streamStatus}` : ""}
+            </p>
+          )}
+          {quoteError && (
+            <p className="provider-warning" role="status">
+              Quote unavailable: {quoteError}
+            </p>
+          )}
           {data.freshnessStatus === "STALE_HISTORY" && (
             <p className="provider-warning" role="status">
               Warning: this historical data is stale. Its latest bar is older than the recent-history window.

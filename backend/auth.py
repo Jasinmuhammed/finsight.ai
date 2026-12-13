@@ -7,7 +7,16 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Annotated
 
-from fastapi import APIRouter, Cookie, Depends, HTTPException, Request, Response, status
+from fastapi import (
+    APIRouter,
+    Cookie,
+    Depends,
+    HTTPException,
+    Request,
+    Response,
+    WebSocket,
+    status,
+)
 from pydantic import BaseModel, Field
 from pwdlib import PasswordHash
 from sqlalchemy import select
@@ -84,6 +93,12 @@ def _check_origin(request: Request) -> None:
 
 def verify_request_origin(request: Request) -> None:
     _check_origin(request)
+
+
+def verify_websocket_origin(websocket: WebSocket) -> None:
+    origin = websocket.headers.get("origin")
+    if origin and origin not in ALLOWED_ORIGINS:
+        raise HTTPException(status_code=403, detail="Request origin is not allowed")
 
 
 def _token_digest(token: str) -> str:

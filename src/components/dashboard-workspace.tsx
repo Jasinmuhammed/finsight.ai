@@ -12,6 +12,8 @@ type ProviderStatus = {
   status: string;
   configured: boolean;
   message: string;
+  health?: string;
+  last_error?: string | null;
 };
 
 type WatchlistItem = {
@@ -526,12 +528,25 @@ export function DashboardWorkspace() {
           <h1>Dashboard</h1>
           <p className="muted">A source-aware summary of your saved workspace.</p>
         </div>
-        <span className={`api-badge ${data.provider?.configured ? "connected" : "offline"}`} role="status">
+        <span
+          className={`api-badge ${
+            data.provider?.configured &&
+            data.provider.health !== "DEGRADED" &&
+            data.provider.health !== "UNAVAILABLE"
+              ? "connected"
+              : "offline"
+          }`}
+          role="status"
+          title={data.provider?.last_error ?? undefined}
+        >
           <span />
           {loading
             ? "Loading workspace"
             : data.provider?.configured
-              ? `Historical data · ${data.provider.provider}`
+              ? data.provider.health === "DEGRADED" ||
+                data.provider.health === "UNAVAILABLE"
+                ? `Data ${data.provider.health.toLowerCase()} · ${data.provider.provider}`
+                : `Historical data · ${data.provider.provider}`
               : "Historical data unavailable"}
         </span>
       </section>
@@ -840,7 +855,7 @@ export function DashboardWorkspace() {
         </div>
         <div className="action-grid">
           <Link className="action-card" href="/screener"><span className="action-icon" aria-hidden="true">⌕</span><span><strong>Stock screener</strong><small>Filter supported instruments using historical data.</small></span><span className="action-arrow" aria-hidden="true">↗</span></Link>
-          <Link className="action-card" href="/analysis"><span className="action-icon" aria-hidden="true">⌁</span><span><strong>Stock analysis</strong><small>Review historical performance, indicators, patterns, and research.</small></span><span className="action-arrow" aria-hidden="true">↗</span></Link>
+          <Link className="action-card" href="/companies"><span className="action-icon" aria-hidden="true">▤</span><span><strong>Company research</strong><small>Search provider-supported companies and open sourced research.</small></span><span className="action-arrow" aria-hidden="true">↗</span></Link>
           <Link className="action-card" href="/charts"><span className="action-icon" aria-hidden="true">◫</span><span><strong>Chart analysis</strong><small>Explore daily candles and technical overlays.</small></span><span className="action-arrow" aria-hidden="true">↗</span></Link>
           <Link className="action-card" href="/backtesting"><span className="action-icon" aria-hidden="true">↗</span><span><strong>Backtesting</strong><small>Simulate a strategy on available historical data.</small></span><span className="action-arrow" aria-hidden="true">↗</span></Link>
         </div>

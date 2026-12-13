@@ -1,6 +1,15 @@
 # Implementation progress
 
-Updated: 2026-10-20
+Updated: 2026-12-12
+
+## Product redesign work (2026-12-12)
+
+- Added a provider-backed `/companies` directory that searches only the configured provider and links returned NSE/BSE instruments to existing sourced research. No demo rows are used.
+- Added explicit company data coverage for historical prices versus unsupported financial statements, filings, and ownership data.
+- Updated primary navigation to the planned product modules; Markets and Discovery remain clearly unavailable until their data and analysis are implemented.
+- Corrected `.env.example`: provider keys are blank, the Gemini model value matches the documented model name, and the CSV directory is blank by default.
+- Added the [product blueprint](product-blueprint.md) and a separate [invention research note](invention-research.md) with preliminary prior art and patentability limits.
+- Frontend regression suite passed (20 tests), TypeScript check passed, and `npm run build` passed with `/companies` prerendered.
 
 ## Completed and verified
 

@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from uuid import uuid4
 
 from sqlalchemy import (
@@ -161,6 +161,115 @@ class WatchlistItem(Base):
     watchlist_id: Mapped[str] = mapped_column(ForeignKey("watchlists.id", ondelete="CASCADE"))
     instrument_id: Mapped[str] = mapped_column(ForeignKey("instruments.id"))
     added_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class DiscoveryInvestigation(Base):
+    __tablename__ = "discovery_investigations"
+    __table_args__ = (
+        UniqueConstraint("user_id", "name", name="uq_discovery_investigation_user_name"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    user_id: Mapped[str] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True
+    )
+    name: Mapped[str] = mapped_column(String(120))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    relationships: Mapped[list["DiscoveryRelationship"]] = relationship(
+        back_populates="investigation", cascade="all, delete-orphan"
+    )
+
+
+class DiscoveryRelationship(Base):
+    __tablename__ = "discovery_relationships"
+    __table_args__ = (
+        CheckConstraint(
+            "polarity IN ('SUPPORTS', 'CONTRADICTS')",
+            name="ck_discovery_relationship_polarity",
+        ),
+        CheckConstraint(
+            "analyst_strength >= 0 AND analyst_strength <= 1",
+            name="ck_discovery_relationship_strength",
+        ),
+        CheckConstraint(
+            "effective_to IS NULL OR effective_from IS NULL OR effective_to >= effective_from",
+            name="ck_discovery_relationship_effective_dates",
+        ),
+        Index(
+            "ix_discovery_relationship_investigation",
+            "investigation_id",
+            "created_at",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    investigation_id: Mapped[str] = mapped_column(
+        ForeignKey("discovery_investigations.id", ondelete="CASCADE"), index=True
+    )
+    source_instrument_id: Mapped[str] = mapped_column(
+        ForeignKey("instruments.id"), index=True
+    )
+    target_instrument_id: Mapped[str] = mapped_column(
+        ForeignKey("instruments.id"), index=True
+    )
+    relation_type: Mapped[str] = mapped_column(String(80))
+    polarity: Mapped[str] = mapped_column(String(12))
+    source_ref: Mapped[str] = mapped_column(Text)
+    evidence_quote: Mapped[str | None] = mapped_column(Text)
+    evidence_page: Mapped[int | None] = mapped_column(Integer)
+    source_published_at: Mapped[date | None] = mapped_column(Date)
+    effective_from: Mapped[date | None] = mapped_column(Date)
+    effective_to: Mapped[date | None] = mapped_column(Date)
+    analyst_strength: Mapped[float] = mapped_column(Numeric(5, 4))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    investigation: Mapped[DiscoveryInvestigation] = relationship(
+        back_populates="relationships"
+    )
+    source_instrument: Mapped[InstrumentRecord] = relationship(
+        foreign_keys=[source_instrument_id]
+    )
+    target_instrument: Mapped[InstrumentRecord] = relationship(
+        foreign_keys=[target_instrument_id]
+    )
+
+
+class AnnualReportRecord(Base):
+    __tablename__ = "annual_reports"
+    __table_args__ = (
+        UniqueConstraint("investigation_id", "sha256", name="uq_annual_report_investigation_hash"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    investigation_id: Mapped[str] = mapped_column(
+        ForeignKey("discovery_investigations.id", ondelete="CASCADE"), index=True
+    )
+    issuer_instrument_id: Mapped[str] = mapped_column(ForeignKey("instruments.id"))
+    filename: Mapped[str] = mapped_column(String(255))
+    fiscal_year: Mapped[str] = mapped_column(String(16))
+    sha256: Mapped[str] = mapped_column(String(64))
+    page_text: Mapped[list] = mapped_column(JSON)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    issuer_instrument: Mapped[InstrumentRecord] = relationship()
+
+
+class AnnualReportCandidate(Base):
+    __tablename__ = "annual_report_candidates"
+    __table_args__ = (
+        CheckConstraint("status IN ('UNVERIFIED', 'APPROVED', 'REJECTED')", name="ck_annual_candidate_status"),
+        CheckConstraint("page_number > 0", name="ck_annual_candidate_page"),
+        Index("ix_annual_candidates_report_status", "report_id", "status"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    report_id: Mapped[str] = mapped_column(ForeignKey("annual_reports.id", ondelete="CASCADE"), index=True)
+    entity_name: Mapped[str] = mapped_column(String(255))
+    relation_type: Mapped[str] = mapped_column(String(16))
+    quote: Mapped[str] = mapped_column(Text)
+    page_number: Mapped[int] = mapped_column(Integer)
+    status: Mapped[str] = mapped_column(String(12), default="UNVERIFIED", server_default="UNVERIFIED")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    graph_relationship_id: Mapped[str | None] = mapped_column(ForeignKey("discovery_relationships.id", ondelete="SET NULL"))
 
 
 class BacktestRun(Base):

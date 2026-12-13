@@ -1,4 +1,4 @@
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 import logging
 import os
@@ -7,22 +7,60 @@ import time
 from typing import AsyncIterator, Literal
 from uuid import UUID
 
-from fastapi import Depends, FastAPI, HTTPException, Path, Query, Response, status
+from fastapi import (
+    Depends,
+    File,
+    Form,
+    FastAPI,
+    HTTPException,
+    Path,
+    Query,
+    Response,
+    UploadFile,
+    WebSocket,
+    WebSocketDisconnect,
+    status,
+)
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
-from sqlalchemy import delete, select, text
+from sqlalchemy import delete, func, select, text
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from backend.alert_scheduler import create_alert_scheduler
 from backend.alerts import poll_alerts
-from backend.auth import get_current_user, router as auth_router, verify_request_origin
+from backend.auth import (
+    get_current_user,
+    router as auth_router,
+    verify_request_origin,
+    verify_websocket_origin,
+)
 from backend.database import get_db
+from backend.discovery import (
+    AnalyzeDiscoveryRequest,
+    AnnualReportCandidateResponse,
+    AnnualReportResponse,
+    CreateDiscoveryInvestigationRequest,
+    CreateDiscoveryRelationshipRequest,
+    DiscoveryAnalysisResponse,
+    DiscoveryInstrumentInput,
+    DiscoveryInstrumentResponse,
+    DiscoveryInvestigationResponse,
+    DiscoveryInvestigationSummary,
+    DiscoveryRelationshipResponse,
+    EvidenceEdge,
+    ReviewAnnualReportCandidateRequest,
+    analyze_discovery_paths,
+)
 from backend.models import (
     Alert,
     AlertEvent,
     BacktestRun,
     BacktestTrade as BacktestTradeRecord,
+    DiscoveryInvestigation,
+    DiscoveryRelationship,
+    AnnualReportCandidate,
+    AnnualReportRecord,
     InstrumentRecord,
     Portfolio,
     PortfolioTransaction,
@@ -30,6 +68,13 @@ from backend.models import (
     User,
     Watchlist,
     WatchlistItem,
+)
+from backend.annual_reports import (
+    MAX_PDF_BYTES,
+    AnnualReportError,
+    extract_pdf_pages,
+    identify_relationships,
+    report_digest,
 )
 from backend.portfolio import (
     PortfolioRisk,
@@ -41,6 +86,7 @@ from backend.market_data import (
     HistoricalCandles,
     InstrumentMetadata,
     MARKET_TIMEZONE,
+    MarketQuote,
     ProviderUnavailable,
     get_market_data_provider,
     historical_freshness,
@@ -76,15 +122,17 @@ from backend.risk_meter import (
 logger = logging.getLogger(__name__)
 
 
-class Instrument(BaseModel):
-    symbol: str
-    name: str
-    exchange: Literal["NSE", "BSE"]
-    currency: Literal["INR"] = "INR"
-    price: float = Field(gt=0)
-    change_percent: float
-    volume: int = Field(ge=0)
-    source: Literal["illustrative_demo"] = "illustrative_demo"
+def provider_http_exception(error: ProviderUnavailable) -> HTTPException:
+    headers = (
+        {"Retry-After": str(error.retry_after)}
+        if error.retry_after is not None
+        else None
+    )
+    return HTTPException(
+        status_code=error.status_code,
+        detail=str(error),
+        headers=headers,
+    )
 
 
 class ScreenerRequest(BaseModel):
@@ -113,14 +161,6 @@ class ScreenerRequest(BaseModel):
                 "min_change_percent must be less than or equal to max_change_percent"
             )
         return self
-
-
-class ScreenerResponse(BaseModel):
-    results: list[Instrument]
-    count: int
-    data_as_of: datetime
-    data_status: Literal["DEMO"]
-    source: str
 
 
 class SavedScreenRequest(BaseModel):
@@ -417,7 +457,7 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
 app = FastAPI(
     title="FinSight AI API",
     version="0.1.0",
-    description="FinSight AI development API. The bundled instrument set is illustrative demo data.",
+    description="FinSight AI API with explicitly selected market-data providers.",
     lifespan=lifespan,
 )
 app.add_middleware(
@@ -436,42 +476,6 @@ app.add_middleware(
 )
 app.include_router(auth_router, prefix="/api/v1")
 
-DEMO_INSTRUMENTS = [
-    Instrument(
-        symbol="DEMO1",
-        name="Example Industries",
-        exchange="NSE",
-        price=1250.0,
-        change_percent=1.42,
-        volume=1523400,
-    ),
-    Instrument(
-        symbol="DEMO2",
-        name="Illustrative Technologies",
-        exchange="BSE",
-        price=842.5,
-        change_percent=-0.68,
-        volume=734200,
-    ),
-    Instrument(
-        symbol="DEMO3",
-        name="Sample Consumer Ltd",
-        exchange="NSE",
-        price=2310.75,
-        change_percent=2.15,
-        volume=2891000,
-    ),
-    Instrument(
-        symbol="DEMO4",
-        name="Placeholder Finance",
-        exchange="NSE",
-        price=486.2,
-        change_percent=-1.1,
-        volume=418600,
-    ),
-]
-
-
 @app.get("/api/v1/health")
 def health() -> dict[str, str]:
     return {"status": "ok", "service": "finsight-api"}
@@ -488,57 +492,83 @@ def readiness(database: Session = Depends(get_db)) -> dict[str, str]:
     return {"status": "ready", "database": "ok"}
 
 
-@app.get("/api/v1/instruments", response_model=list[Instrument])
-def list_instruments() -> list[Instrument]:
-    return DEMO_INSTRUMENTS
-
-
-@app.post("/api/v1/screener", response_model=ScreenerResponse)
-def screen_instruments(filters: ScreenerRequest) -> ScreenerResponse:
-    predicates = []
-    if filters.min_price is not None:
-        predicates.append(lambda item: item.price >= filters.min_price)
-    if filters.max_price is not None:
-        predicates.append(lambda item: item.price <= filters.max_price)
-    if filters.min_change_percent is not None:
-        predicates.append(
-            lambda item: item.change_percent >= filters.min_change_percent
-        )
-    if filters.max_change_percent is not None:
-        predicates.append(
-            lambda item: item.change_percent <= filters.max_change_percent
-        )
-    if filters.min_volume is not None:
-        predicates.append(lambda item: item.volume >= filters.min_volume)
-    if filters.exchange is not None:
-        predicates.append(lambda item: item.exchange == filters.exchange)
-
-    def matches(item: Instrument) -> bool:
-        if not predicates:
-            return True
-        outcomes = [predicate(item) for predicate in predicates]
-        return all(outcomes) if filters.combine == "AND" else any(outcomes)
-
-    return ScreenerResponse(
-        results=[item for item in DEMO_INSTRUMENTS if matches(item)],
-        count=sum(matches(item) for item in DEMO_INSTRUMENTS),
-        data_as_of=datetime.now(timezone.utc),
-        data_status="DEMO",
-        source="Illustrative demo dataset; not market data",
+@app.get("/api/v1/instruments")
+def list_instruments() -> None:
+    raise HTTPException(
+        status_code=410,
+        detail="This legacy endpoint served illustrative demo records. Use /api/v1/market-data/instruments/search.",
     )
 
 
-@app.get("/api/v1/instruments/{symbol}", response_model=Instrument)
-def get_instrument(symbol: str) -> Instrument:
-    for instrument in DEMO_INSTRUMENTS:
-        if instrument.symbol == symbol.upper():
-            return instrument
-    raise HTTPException(status_code=404, detail="Instrument not found")
+@app.post("/api/v1/screener")
+def screen_instruments(_filters: ScreenerRequest) -> None:
+    raise HTTPException(
+        status_code=410,
+        detail="This legacy endpoint screened illustrative demo records. Use /api/v1/market-data/screener.",
+    )
+
+
+@app.get("/api/v1/instruments/{symbol}")
+def get_instrument(symbol: str) -> None:
+    raise HTTPException(
+        status_code=410,
+        detail="This legacy endpoint served illustrative demo records. Use /api/v1/market-data/instruments/search.",
+    )
 
 
 @app.get("/api/v1/market-data/status")
-def market_data_status() -> dict[str, str | bool]:
+def market_data_status() -> dict[str, object]:
     return get_market_data_provider().status()
+
+
+@app.get(
+    "/api/v1/market-data/instruments/{exchange}/{symbol}/quote",
+    response_model=MarketQuote,
+)
+def market_quote(
+    exchange: Literal["NSE", "BSE"],
+    symbol: str = Path(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$"),
+) -> MarketQuote:
+    try:
+        return get_market_data_provider().market_quote(symbol, exchange)
+    except ProviderUnavailable as error:
+        raise provider_http_exception(error) from error
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+
+
+@app.websocket(
+    "/api/v1/market-data/instruments/{exchange}/{symbol}/stream",
+    dependencies=[Depends(verify_websocket_origin), Depends(get_current_user)],
+)
+async def stream_market_data(
+    websocket: WebSocket,
+    exchange: Literal["NSE", "BSE"],
+    symbol: str = Path(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$"),
+) -> None:
+    await websocket.accept()
+    stream_quotes = getattr(get_market_data_provider(), "stream_quotes", None)
+    if not callable(stream_quotes):
+        await websocket.send_json(
+            {"detail": "The selected market-data provider does not support streaming."}
+        )
+        await websocket.close(code=1013)
+        return
+    try:
+        stream = stream_quotes(symbol, exchange)
+        async with aclosing(stream):
+            async for quote in stream:
+                await websocket.send_json(quote.model_dump(mode="json"))
+    except ProviderUnavailable as error:
+        try:
+            await websocket.send_json(
+                {"detail": str(error), "status_code": error.status_code}
+            )
+            await websocket.close(code=1011)
+        except WebSocketDisconnect:
+            return
+    except WebSocketDisconnect:
+        return
 
 
 @app.get("/api/v1/news", response_model=NewsResponse)
@@ -1087,7 +1117,7 @@ def poll_user_alerts(
     try:
         result = poll_alerts(database, provider, user_id=user.id)
     except ProviderUnavailable as error:
-        raise HTTPException(status_code=503, detail=str(error)) from error
+        raise provider_http_exception(error) from error
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
     return AlertPollResponse(
@@ -1186,7 +1216,7 @@ def screen_historical_data(
             get_market_data_provider(), filters
         )
     except ProviderUnavailable as error:
-        raise HTTPException(status_code=503, detail=str(error)) from error
+        raise provider_http_exception(error) from error
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
 
@@ -1199,7 +1229,514 @@ def search_market_instruments(
     try:
         return get_market_data_provider().search_instruments(query, limit)
     except ProviderUnavailable as error:
-        raise HTTPException(status_code=503, detail=str(error)) from error
+        raise provider_http_exception(error) from error
+
+
+def _discovery_instrument_response(
+    instrument: InstrumentRecord,
+) -> DiscoveryInstrumentResponse:
+    return DiscoveryInstrumentResponse(
+        id=instrument.id,
+        symbol=instrument.symbol,
+        exchange=instrument.exchange,
+        name=instrument.name,
+    )
+
+
+def _discovery_relationship_response(
+    relationship_record: DiscoveryRelationship,
+) -> DiscoveryRelationshipResponse:
+    return DiscoveryRelationshipResponse(
+        id=relationship_record.id,
+        source=_discovery_instrument_response(relationship_record.source_instrument),
+        target=_discovery_instrument_response(relationship_record.target_instrument),
+        relation_type=relationship_record.relation_type,
+        polarity=relationship_record.polarity,
+        source_ref=relationship_record.source_ref,
+        evidence_quote=relationship_record.evidence_quote,
+        evidence_page=relationship_record.evidence_page,
+        source_published_at=relationship_record.source_published_at,
+        effective_from=relationship_record.effective_from,
+        effective_to=relationship_record.effective_to,
+        analyst_strength=float(relationship_record.analyst_strength),
+        created_at=relationship_record.created_at,
+    )
+
+
+def _discovery_investigation_for_user(
+    investigation_id: UUID,
+    user: User,
+    database: Session,
+) -> DiscoveryInvestigation:
+    investigation = database.scalar(
+        select(DiscoveryInvestigation).where(
+            DiscoveryInvestigation.id == str(investigation_id),
+            DiscoveryInvestigation.user_id == user.id,
+        )
+    )
+    if investigation is None:
+        raise HTTPException(status_code=404, detail="Investigation not found")
+    return investigation
+
+
+def _get_or_create_discovery_instrument(
+    instrument_input: DiscoveryInstrumentInput,
+    database: Session,
+) -> InstrumentRecord:
+    instrument = database.scalar(
+        select(InstrumentRecord).where(
+            InstrumentRecord.exchange == instrument_input.exchange,
+            InstrumentRecord.symbol == instrument_input.symbol,
+        )
+    )
+    if instrument is not None:
+        return instrument
+
+    instrument = InstrumentRecord(
+        symbol=instrument_input.symbol,
+        exchange=instrument_input.exchange,
+        name=instrument_input.name,
+        currency="INR",
+        data_source="discovery_investigation",
+    )
+    database.add(instrument)
+    database.flush()
+    return instrument
+
+
+def _annual_report_candidate_response(
+    candidate: AnnualReportCandidate,
+) -> AnnualReportCandidateResponse:
+    return AnnualReportCandidateResponse(
+        id=candidate.id,
+        entity_name=candidate.entity_name,
+        relation_type=candidate.relation_type,
+        quote=candidate.quote,
+        page_number=candidate.page_number,
+        status=candidate.status,
+        created_at=candidate.created_at,
+        reviewed_at=candidate.reviewed_at,
+        graph_relationship_id=candidate.graph_relationship_id,
+    )
+
+
+def _annual_report_for_user(
+    report_id: UUID, user: User, database: Session
+) -> AnnualReportRecord:
+    report = database.scalar(
+        select(AnnualReportRecord)
+        .join(DiscoveryInvestigation)
+        .where(
+            AnnualReportRecord.id == str(report_id),
+            DiscoveryInvestigation.user_id == user.id,
+        )
+    )
+    if report is None:
+        raise HTTPException(status_code=404, detail="Annual report not found")
+    return report
+
+
+def _annual_report_response(
+    report: AnnualReportRecord, database: Session
+) -> AnnualReportResponse:
+    candidates = list(
+        database.scalars(
+            select(AnnualReportCandidate)
+            .where(AnnualReportCandidate.report_id == report.id)
+            .order_by(AnnualReportCandidate.created_at, AnnualReportCandidate.id)
+        )
+    )
+    return AnnualReportResponse(
+        id=report.id,
+        filename=report.filename,
+        fiscal_year=report.fiscal_year,
+        issuer=_discovery_instrument_response(report.issuer_instrument),
+        created_at=report.created_at,
+        candidates=[_annual_report_candidate_response(item) for item in candidates],
+    )
+
+
+@app.post(
+    "/api/v1/discovery/investigations/{investigation_id}/annual-reports",
+    response_model=AnnualReportResponse,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(verify_request_origin)],
+)
+async def ingest_discovery_annual_report(
+    investigation_id: UUID,
+    file: UploadFile = File(...),
+    issuer_symbol: str = Form(..., min_length=1, max_length=32),
+    issuer_exchange: Literal["NSE", "BSE"] = Form(...),
+    issuer_name: str = Form(..., min_length=1, max_length=255),
+    fiscal_year: str = Form(..., min_length=4, max_length=16),
+    user: User = Depends(get_current_user),
+    database: Session = Depends(get_db),
+) -> AnnualReportResponse:
+    investigation = _discovery_investigation_for_user(investigation_id, user, database)
+    filename = (file.filename or "annual-report.pdf").replace("\\", "/").split("/")[-1][:255]
+    if not filename.lower().endswith(".pdf"):
+        raise HTTPException(status_code=415, detail="Upload must have a .pdf filename")
+    content = await file.read(MAX_PDF_BYTES + 1)
+    try:
+        pages = extract_pdf_pages(content)
+        findings = identify_relationships(pages)
+        issuer_input = DiscoveryInstrumentInput(
+            symbol=issuer_symbol, exchange=issuer_exchange, name=issuer_name
+        )
+    except AnnualReportError as error:
+        raise HTTPException(status_code=503 if "not configured" in str(error).lower() else 422, detail=str(error)) from error
+    except Exception as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    digest = report_digest(content)
+    duplicate = database.scalar(
+        select(AnnualReportRecord).where(
+            AnnualReportRecord.investigation_id == investigation.id,
+            AnnualReportRecord.sha256 == digest,
+        )
+    )
+    if duplicate is not None:
+        raise HTTPException(status_code=409, detail="This annual report was already ingested")
+    issuer = _get_or_create_discovery_instrument(issuer_input, database)
+    report = AnnualReportRecord(
+        investigation_id=investigation.id,
+        issuer_instrument_id=issuer.id,
+        filename=filename,
+        fiscal_year=fiscal_year.strip(),
+        sha256=digest,
+        page_text=pages,
+    )
+    database.add(report)
+    database.flush()
+    candidates = [
+        AnnualReportCandidate(
+            report_id=report.id,
+            entity_name=item["entity_name"],
+            relation_type=item["relation_type"],
+            quote=item["quote"],
+            page_number=item["page_number"],
+            status="UNVERIFIED",
+        )
+        for item in findings
+    ]
+    database.add_all(candidates)
+    database.commit()
+    database.refresh(report)
+    return _annual_report_response(report, database)
+
+
+@app.get(
+    "/api/v1/discovery/investigations/{investigation_id}/annual-reports",
+    response_model=list[AnnualReportResponse],
+)
+def list_discovery_annual_reports(
+    investigation_id: UUID,
+    user: User = Depends(get_current_user),
+    database: Session = Depends(get_db),
+) -> list[AnnualReportResponse]:
+    investigation = _discovery_investigation_for_user(investigation_id, user, database)
+    reports = list(
+        database.scalars(
+            select(AnnualReportRecord)
+            .where(AnnualReportRecord.investigation_id == investigation.id)
+            .order_by(AnnualReportRecord.created_at.desc(), AnnualReportRecord.id)
+            .limit(100)
+        )
+    )
+    return [_annual_report_response(report, database) for report in reports]
+
+
+@app.get(
+    "/api/v1/discovery/annual-reports/{report_id}",
+    response_model=AnnualReportResponse,
+)
+def get_discovery_annual_report(
+    report_id: UUID,
+    user: User = Depends(get_current_user),
+    database: Session = Depends(get_db),
+) -> AnnualReportResponse:
+    return _annual_report_response(_annual_report_for_user(report_id, user, database), database)
+
+
+@app.post(
+    "/api/v1/discovery/annual-reports/candidates/{candidate_id}/review",
+    response_model=AnnualReportCandidateResponse,
+    dependencies=[Depends(verify_request_origin)],
+)
+def review_discovery_annual_report_candidate(
+    candidate_id: UUID,
+    payload: ReviewAnnualReportCandidateRequest,
+    user: User = Depends(get_current_user),
+    database: Session = Depends(get_db),
+) -> AnnualReportCandidateResponse:
+    candidate = database.scalar(
+        select(AnnualReportCandidate)
+        .join(AnnualReportRecord)
+        .join(DiscoveryInvestigation)
+        .where(
+            AnnualReportCandidate.id == str(candidate_id),
+            DiscoveryInvestigation.user_id == user.id,
+        )
+    )
+    if candidate is None:
+        raise HTTPException(status_code=404, detail="Annual report candidate not found")
+    if candidate.status != "UNVERIFIED":
+        raise HTTPException(status_code=409, detail="Candidate has already been reviewed")
+    report = database.get(AnnualReportRecord, candidate.report_id)
+    investigation = database.get(DiscoveryInvestigation, report.investigation_id)
+    if payload.action == "REJECT":
+        candidate.status = "REJECTED"
+        candidate.reviewed_at = datetime.now(timezone.utc)
+        database.commit()
+        database.refresh(candidate)
+        return _annual_report_candidate_response(candidate)
+
+    assert payload.target is not None
+    source = report.issuer_instrument
+    if (payload.target.exchange, payload.target.symbol) == (source.exchange, source.symbol):
+        raise HTTPException(status_code=422, detail="A relationship must connect two instruments")
+    target = _get_or_create_discovery_instrument(payload.target, database)
+    graph_relationship = DiscoveryRelationship(
+        investigation_id=investigation.id,
+        source_instrument_id=source.id,
+        target_instrument_id=target.id,
+        relation_type=candidate.relation_type.lower(),
+        polarity="SUPPORTS",
+        source_ref=f"annual-report:{report.filename}#page={candidate.page_number}",
+        evidence_quote=candidate.quote,
+        evidence_page=candidate.page_number,
+        source_published_at=payload.source_published_at,
+        effective_from=payload.effective_from,
+        effective_to=payload.effective_to,
+        analyst_strength=payload.analyst_strength,
+    )
+    database.add(graph_relationship)
+    database.flush()
+    candidate.status = "APPROVED"
+    candidate.reviewed_at = datetime.now(timezone.utc)
+    candidate.graph_relationship_id = graph_relationship.id
+    database.commit()
+    database.refresh(candidate)
+    return _annual_report_candidate_response(candidate)
+
+
+@app.post(
+    "/api/v1/discovery/investigations",
+    response_model=DiscoveryInvestigationSummary,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(verify_request_origin)],
+)
+def create_discovery_investigation(
+    payload: CreateDiscoveryInvestigationRequest,
+    user: User = Depends(get_current_user),
+    database: Session = Depends(get_db),
+) -> DiscoveryInvestigationSummary:
+    investigation = DiscoveryInvestigation(user_id=user.id, name=payload.name)
+    database.add(investigation)
+    try:
+        database.commit()
+    except IntegrityError as error:
+        database.rollback()
+        raise HTTPException(
+            status_code=409, detail="An investigation with this name already exists"
+        ) from error
+    database.refresh(investigation)
+    return DiscoveryInvestigationSummary(
+        id=investigation.id,
+        name=investigation.name,
+        created_at=investigation.created_at,
+        relationship_count=0,
+    )
+
+
+@app.get(
+    "/api/v1/discovery/investigations",
+    response_model=list[DiscoveryInvestigationSummary],
+)
+def list_discovery_investigations(
+    user: User = Depends(get_current_user),
+    database: Session = Depends(get_db),
+) -> list[DiscoveryInvestigationSummary]:
+    investigations = list(
+        database.scalars(
+            select(DiscoveryInvestigation)
+            .where(DiscoveryInvestigation.user_id == user.id)
+            .order_by(DiscoveryInvestigation.created_at, DiscoveryInvestigation.id)
+        )
+    )
+    counts = dict(
+        database.execute(
+            select(
+                DiscoveryRelationship.investigation_id,
+                func.count(DiscoveryRelationship.id),
+            )
+            .where(
+                DiscoveryRelationship.investigation_id.in_(
+                    [item.id for item in investigations]
+                )
+            )
+            .group_by(DiscoveryRelationship.investigation_id)
+        ).all()
+    ) if investigations else {}
+    return [
+        DiscoveryInvestigationSummary(
+            id=item.id,
+            name=item.name,
+            created_at=item.created_at,
+            relationship_count=counts.get(item.id, 0),
+        )
+        for item in investigations
+    ]
+
+
+@app.get(
+    "/api/v1/discovery/investigations/{investigation_id}",
+    response_model=DiscoveryInvestigationResponse,
+)
+def get_discovery_investigation(
+    investigation_id: UUID,
+    user: User = Depends(get_current_user),
+    database: Session = Depends(get_db),
+) -> DiscoveryInvestigationResponse:
+    investigation = _discovery_investigation_for_user(
+        investigation_id, user, database
+    )
+    relationship_records = list(
+        database.scalars(
+            select(DiscoveryRelationship)
+            .where(DiscoveryRelationship.investigation_id == investigation.id)
+            .order_by(DiscoveryRelationship.created_at, DiscoveryRelationship.id)
+        )
+    )
+    return DiscoveryInvestigationResponse(
+        id=investigation.id,
+        name=investigation.name,
+        created_at=investigation.created_at,
+        relationship_count=len(relationship_records),
+        relationships=[
+            _discovery_relationship_response(item) for item in relationship_records
+        ],
+    )
+
+
+@app.post(
+    "/api/v1/discovery/investigations/{investigation_id}/relationships",
+    response_model=DiscoveryRelationshipResponse,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(verify_request_origin)],
+)
+def add_discovery_relationship(
+    investigation_id: UUID,
+    payload: CreateDiscoveryRelationshipRequest,
+    user: User = Depends(get_current_user),
+    database: Session = Depends(get_db),
+) -> DiscoveryRelationshipResponse:
+    investigation = _discovery_investigation_for_user(
+        investigation_id, user, database
+    )
+    if (
+        payload.source.exchange == payload.target.exchange
+        and payload.source.symbol == payload.target.symbol
+    ):
+        raise HTTPException(
+            status_code=422, detail="A relationship must connect two instruments"
+        )
+
+    source = _get_or_create_discovery_instrument(payload.source, database)
+    target = _get_or_create_discovery_instrument(payload.target, database)
+    relationship_record = DiscoveryRelationship(
+        investigation_id=investigation.id,
+        source_instrument_id=source.id,
+        target_instrument_id=target.id,
+        relation_type=payload.relation_type,
+        polarity=payload.polarity,
+        source_ref=payload.source_ref,
+        source_published_at=payload.source_published_at,
+        effective_from=payload.effective_from,
+        effective_to=payload.effective_to,
+        analyst_strength=payload.analyst_strength,
+    )
+    database.add(relationship_record)
+    try:
+        database.commit()
+    except IntegrityError as error:
+        database.rollback()
+        raise HTTPException(
+            status_code=409, detail="The relationship evidence could not be saved"
+        ) from error
+    database.refresh(relationship_record)
+    return _discovery_relationship_response(relationship_record)
+
+
+@app.post(
+    "/api/v1/discovery/investigations/{investigation_id}/analyze",
+    response_model=DiscoveryAnalysisResponse,
+    dependencies=[Depends(verify_request_origin)],
+)
+def analyze_discovery_investigation(
+    investigation_id: UUID,
+    payload: AnalyzeDiscoveryRequest,
+    user: User = Depends(get_current_user),
+    database: Session = Depends(get_db),
+) -> DiscoveryAnalysisResponse:
+    investigation = _discovery_investigation_for_user(
+        investigation_id, user, database
+    )
+    source = database.scalar(
+        select(InstrumentRecord).where(
+            InstrumentRecord.exchange == payload.source.exchange,
+            InstrumentRecord.symbol == payload.source.symbol,
+        )
+    )
+    if source is None:
+        raise HTTPException(
+            status_code=404, detail="Starting instrument is not in this investigation"
+        )
+
+    relationship_count = database.scalar(
+        select(func.count(DiscoveryRelationship.id)).where(
+            DiscoveryRelationship.investigation_id == investigation.id
+        )
+    ) or 0
+    if relationship_count > 200:
+        raise HTTPException(
+            status_code=413,
+            detail=(
+                "Evidence trace is limited to 200 relationship records per analysis; "
+                "create a narrower investigation."
+            ),
+        )
+
+    relationship_records = list(
+        database.scalars(
+            select(DiscoveryRelationship)
+            .where(DiscoveryRelationship.investigation_id == investigation.id)
+            .order_by(DiscoveryRelationship.id)
+        )
+    )
+    edges = [
+        EvidenceEdge(
+            id=item.id,
+            source_id=item.source_instrument_id,
+            source=_discovery_instrument_response(item.source_instrument),
+            target_id=item.target_instrument_id,
+            target=_discovery_instrument_response(item.target_instrument),
+            relation_type=item.relation_type,
+            polarity=item.polarity,
+            source_ref=item.source_ref,
+            evidence_quote=item.evidence_quote,
+            evidence_page=item.evidence_page,
+            source_published_at=item.source_published_at,
+            effective_from=item.effective_from,
+            effective_to=item.effective_to,
+            analyst_strength=float(item.analyst_strength),
+        )
+        for item in relationship_records
+    ]
+    return analyze_discovery_paths(
+        edges,
+        source.id,
+        payload.as_of or datetime.now(MARKET_TIMEZONE).date(),
+    )
 
 
 @app.get(
@@ -1217,7 +1754,7 @@ def historical_candles(
     try:
         candles = provider.historical_daily_candles(symbol, exchange, start, end)
     except ProviderUnavailable as error:
-        raise HTTPException(status_code=503, detail=str(error)) from error
+        raise provider_http_exception(error) from error
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
     candles = candles[-limit:]
@@ -1254,7 +1791,7 @@ def instrument_indicators(
     try:
         candles = provider.historical_daily_candles(symbol, exchange, start, end)
     except ProviderUnavailable as error:
-        raise HTTPException(status_code=503, detail=str(error)) from error
+        raise provider_http_exception(error) from error
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
     candles = candles[-limit:]
@@ -1292,7 +1829,7 @@ def instrument_patterns(
     try:
         candles = provider.historical_daily_candles(symbol, exchange, start, end)
     except ProviderUnavailable as error:
-        raise HTTPException(status_code=503, detail=str(error)) from error
+        raise provider_http_exception(error) from error
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
     candles = candles[-limit:]
@@ -1328,7 +1865,7 @@ def run_historical_backtest(
             payload.symbol, payload.exchange, payload.start, payload.end
         )
     except ProviderUnavailable as error:
-        raise HTTPException(status_code=503, detail=str(error)) from error
+        raise provider_http_exception(error) from error
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
     if len(candles) < 2:
@@ -1841,10 +2378,7 @@ def risk_meter(
             payload.symbol, payload.exchange, start, end
         )[-500:]
     except ProviderUnavailable as error:
-        raise HTTPException(
-            status_code=502,
-            detail="Configured historical market-data provider could not supply the risk assessment.",
-        ) from error
+        raise provider_http_exception(error) from error
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
 
@@ -1949,7 +2483,7 @@ def run_saved_screen(
     try:
         return screen_historical_instruments(get_market_data_provider(), filters)
     except ProviderUnavailable as error:
-        raise HTTPException(status_code=503, detail=str(error)) from error
+        raise provider_http_exception(error) from error
     except ValueError as error:
         raise HTTPException(status_code=422, detail=str(error)) from error
 

@@ -18,7 +18,7 @@ client = TestClient(app)
 
 
 @pytest.fixture(autouse=True)
-def isolated_database():
+def isolated_database(monkeypatch):
     engine = create_engine(
         "sqlite://",
         connect_args={"check_same_thread": False},
@@ -33,6 +33,9 @@ def isolated_database():
     app.dependency_overrides[get_db] = override_get_db
     auth.attempts.clear()
     main_module.research_attempts.clear()
+    # Keep provider-dependent API tests deterministic when a developer has a
+    # provider selected in the project .env file.
+    monkeypatch.setenv("MARKET_DATA_PROVIDER", "demo")
     get_market_data_provider.cache_clear()
     yield
     app.dependency_overrides.clear()
@@ -362,26 +365,29 @@ def test_readiness_reports_database_failure():
     assert response.json()["detail"] == "Database readiness check failed."
 
 
-def test_screener_applies_and_filters():
+def test_legacy_screener_returns_gone_instead_of_demo_records():
     response = client.post(
         "/api/v1/screener",
         json={"min_price": 1000, "min_change_percent": 1, "combine": "AND"},
     )
-    assert response.status_code == 200
-    payload = response.json()
-    assert payload["data_status"] == "DEMO"
-    assert payload["count"] == 2
-    assert {item["symbol"] for item in payload["results"]} == {"DEMO1", "DEMO3"}
+    assert response.status_code == 410
+    assert "illustrative demo records" in response.json()["detail"]
 
 
-def test_screener_supports_or_filters():
+def test_legacy_instrument_endpoints_do_not_return_demo_records():
+    listing = client.get("/api/v1/instruments")
     response = client.post(
         "/api/v1/screener",
         json={"max_price": 500, "min_change_percent": 2, "combine": "OR"},
     )
-    assert response.status_code == 200
-    assert response.json()["count"] == 2
-    assert {item["symbol"] for item in response.json()["results"]} == {"DEMO3", "DEMO4"}
+    lookup = client.get("/api/v1/instruments/DEMO1")
+    assert listing.status_code == 410
+    assert response.status_code == 410
+    assert lookup.status_code == 410
+    assert all(
+        "illustrative demo records" in result.json()["detail"]
+        for result in (listing, response, lookup)
+    )
 
 
 def test_screener_rejects_invalid_ranges():
@@ -391,9 +397,9 @@ def test_screener_rejects_invalid_ranges():
     assert response.status_code == 422
 
 
-def test_unknown_instrument_returns_not_found():
+def test_legacy_instrument_lookup_returns_gone():
     response = client.get("/api/v1/instruments/UNKNOWN")
-    assert response.status_code == 404
+    assert response.status_code == 410
 
 
 def test_registration_hashes_password_and_sets_secure_cookie():
@@ -1202,9 +1208,8 @@ def test_risk_meter_handles_provider_error_and_suppresses_stale_recommendations(
         ),
     )
     failed = client.post("/api/v1/risk-meter", json=payload)
-    assert failed.status_code == 502
-    assert "could not supply" in failed.json()["detail"]
-    assert "sanitized upstream failure" not in failed.json()["detail"]
+    assert failed.status_code == 503
+    assert "sanitized upstream failure" in failed.json()["detail"]
 
     monkeypatch.setattr(
         main_module,

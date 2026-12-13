@@ -19,9 +19,46 @@ const news = read("../src/components/news-workspace.tsx");
 const watchlists = read("../src/components/watchlists-workspace.tsx");
 const styles = read("../src/app/globals.css");
 
-test("sidebar routes distinguish Stock Analysis and Chart Analysis", () => {
-  assert.match(navigation, /label:\s*"Stock analysis",\s*href:\s*"\/analysis"/);
-  assert.match(navigation, /label:\s*"Chart analysis",\s*href:\s*"\/charts"/);
+test("sidebar exposes the new product modules and the chart workspace", () => {
+  assert.match(navigation, /label:\s*"Overview",\s*href:\s*"\/"/);
+  assert.match(navigation, /label:\s*"Companies",\s*href:\s*"\/companies"/);
+  assert.match(navigation, /label:\s*"Research",\s*href:\s*"\/analysis"/);
+  assert.match(navigation, /label:\s*"Markets",\s*href:\s*"\/screener"/);
+  assert.match(navigation, /label:\s*"Discovery",\s*href:\s*"\/discovery"/);
+  assert.match(navigation, /label:\s*"Risk intelligence",\s*href:\s*"\/risk"/);
+  assert.match(navigation, /label:\s*"Portfolio",\s*href:\s*"\/portfolio"/);
+  assert.match(navigation, /label:\s*"Watchlists",\s*href:\s*"\/watchlists"/);
+});
+
+test("global command search is provider-backed and discovery preserves dated source evidence", () => {
+  const shell = read("../src/components/app-shell.tsx");
+  const discoveryPage = read("../src/app/discovery/page.tsx");
+  const discovery = read("../src/components/discovery-workspace.tsx");
+  assert.match(shell, /market-data\/instruments\/search/);
+  assert.match(shell, /Ctrl K/);
+  assert.match(shell, /shell-collapsed/);
+  assert.match(shell, /localStorage\.setItem\("finsight-theme"/);
+  assert.match(discoveryPage, /<DiscoveryWorkspace\s*\/>/);
+  assert.match(discovery, /analyst-authored/);
+  assert.match(discovery, /Source URL or document reference/);
+  assert.match(discovery, /effective_from/);
+  assert.match(discovery, /discovery\/investigations/);
+  assert.match(discovery, /not independently verified/);
+  assert.doesNotMatch(discovery, /current page session only/);
+  assert.doesNotMatch(discovery, /sample company|illustrative company/i);
+});
+
+test("company directory searches provider results and exposes actual data coverage", () => {
+  const companyRoute = read("../src/app/companies/page.tsx");
+  const directory = read("../src/components/company-directory.tsx");
+  assert.match(companyRoute, /<CompanyDirectory\s*\/>/);
+  assert.match(companyRoute, /PROVIDER-DEPENDENT/);
+  assert.match(companyRoute, /Financial statements/);
+  assert.match(companyRoute, /Filings and ownership/);
+  assert.match(directory, /market-data\/instruments\/search/);
+  assert.match(directory, /configured provider/);
+  assert.match(directory, /\/analysis\?symbol=/);
+  assert.doesNotMatch(directory, /DEMO[0-9]|SAMPLE/);
 });
 
 test("analysis and chart routes select their focused presentation modes", () => {
@@ -41,6 +78,9 @@ test("chart and analysis share the same historical data requests", () => {
   assert.match(historicalChart, /fetch\(`\$\{path\}\/candles/);
   assert.match(historicalChart, /fetch\(`\$\{path\}\/indicators/);
   assert.match(historicalChart, /fetch\(`\$\{path\}\/patterns/);
+  assert.match(historicalChart, /fetch\(`\$\{path\}\/quote/);
+  assert.match(historicalChart, /new WebSocket\(/);
+  assert.match(historicalChart, /\{quote\.exchange\}:\{quote\.symbol\} · \{quote\.provider\} · \{quote\.data_status\}/);
   assert.match(historicalChart, /new URLSearchParams\(window\.location\.search\)/);
 });
 

@@ -20,7 +20,10 @@ Set these variables in the API service, not in browser-visible frontend configur
 - `SESSION_COOKIE_SECURE=true`.
 - `AUTH_ALLOWED_ORIGINS`: comma-separated exact HTTPS frontend origins; do not use wildcard origins with cookies.
 - `ALERT_POLL_INTERVAL_SECONDS`: set to `300` or `0` to disable scheduled alert polling. The scheduler is in-process; run exactly one API process while it is enabled.
-- `MARKET_DATA_PROVIDER` and `MARKET_DATA_CSV_DIR`: optional user-supplied historical CSV configuration. CSV data remains historical and its rights/provenance are the operator's responsibility.
+- `MARKET_DATA_PROVIDER`: explicitly select `csv`, `finnhub`, `yahoo`, or `upstox`; the safe default `unconfigured` does not provide instrument prices. Never use a provider error as a reason to serve demo data.
+- `MARKET_DATA_CSV_DIR`: optional user-supplied historical CSV configuration. CSV data remains historical and its rights/provenance are the operator's responsibility.
+- `FINNHUB_API_KEY` and `FINNHUB_SYMBOLS`: optional server-side Finnhub historical/quote access. Verify account entitlement, exchange coverage, attribution, and permitted use. News integration is separate from market-data provider selection.
+- `UPSTOX_ACCESS_TOKEN`: optional server-side OAuth token for Upstox V3 historical candles, quote snapshots, and authorized WebSocket streaming. Implement token provisioning/refresh and secret rotation before deployment; this app does not perform Upstox login or refresh tokens.
 - `FINNHUB_API_KEY`: optional server-side financial-news access; verify account limits, attribution, and permitted use.
 - `GEMINI_API_KEY` and optional `GEMINI_MODEL`: optional server-side article summaries. Do not add these to `NEXT_PUBLIC_*` variables.
 
